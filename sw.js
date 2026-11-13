@@ -1,4 +1,4 @@
-const CACHE_NAME = "whisper-shell-v4";
+const CACHE_NAME = "whisper-shell-v5";
 const SHELL_FILES = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -18,10 +18,31 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  // Network-first for everything so chat data is never served stale;
-  // falls back to the cached app shell only if offline.
+  const url = new URL(event.request.url);
+
+  // Запросы к базам данных и сторонним API всегда идут напрямую в сеть
+  if (
+    event.request.method !== "GET" ||
+    url.origin !== self.location.origin
+  ) {
+    return;
+  }
+
+  // Оболочка приложения отдаётся мгновенно из кэша, а в фоне обновляется с GitHub
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    caches.match(event.request).then((cached) => {
+      const fetchPromise = fetch(event.request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          }
+          return networkResponse;
+        })
+        .catch(() => cached);
+
+      return cached || fetchPromise;
+    })
   );
 });
 
