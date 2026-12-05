@@ -1,4 +1,4 @@
-const CACHE_NAME = "whisper-shell-v5";
+const CACHE_NAME = "whisper-shell-v6";
 const SHELL_FILES = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -25,6 +25,15 @@ self.addEventListener("fetch", (event) => {
     event.request.method !== "GET" ||
     url.origin !== self.location.origin
   ) {
+    return;
+  }
+
+  // HTML: network first, cached shell only when offline.
+  if (event.request.mode === "navigate") {
+    event.respondWith(fetch(event.request, { cache: "no-cache" }).then(async response => {
+      if (response.ok) { const cache = await caches.open(CACHE_NAME); await cache.put(event.request, response.clone()); }
+      return response;
+    }).catch(async () => (await caches.match(event.request)) || (await caches.match("./index.html")) || Response.error()));
     return;
   }
 
