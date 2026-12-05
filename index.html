@@ -255,6 +255,7 @@
       <button id="theme-btn" aria-label="Сменить тему">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C22 6.012 17.461 2 12 2z"/></svg>
       </button>
+      <button id="storage-clean-open" aria-label="Управление хранилищем" title="Управление хранилищем">⚙</button>
       <button id="leave-btn" aria-label="Выйти из комнаты">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       </button>
@@ -378,6 +379,25 @@
   </div>
 </div>
 
+<dialog id="storage-clean-dialog" style="background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:14px;width:min(90vw,420px);max-height:85vh;overflow:auto;padding:18px;">
+  <h3>Управление хранилищем</h3>
+  <p>Удаление у всех участников. Вложения удаляются навсегда.</p>
+  <label>Период <select id="storage-period" style="display:block;width:100%;margin:8px 0;padding:8px">
+    <option value="old">Всё до начала текущего месяца</option>
+    <option value="month">Только прошлый месяц</option>
+    <option value="30">Старше 30 дней</option>
+    <option value="custom">Всё до выбранной даты</option>
+  </select></label>
+  <input id="storage-date" type="date" hidden style="margin:8px 0">
+  <p><label><input id="storage-trash" type="checkbox" checked> Очистить всю корзину</label></p>
+  <p style="font-size:13px">Даты по местному времени устройства. На время очистки не отправляйте, не редактируйте и не удаляйте сообщения с обоих устройств.</p>
+  <p id="storage-status" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></p>
+  <div style="display:flex;flex-wrap:wrap;gap:8px">
+    <button id="storage-preview" type="button">Рассчитать</button>
+    <button id="storage-execute" type="button" disabled style="color:#e66">Удалить навсегда</button>
+    <button id="storage-close" type="button">Закрыть</button>
+  </div>
+</dialog>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-app.js";
 import { getDatabase, ref, push, onValue, off, update, remove, set, get, onDisconnect, serverTimestamp, query, orderByChild, limitToLast, endBefore, startAt } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-database.js";
@@ -2448,6 +2468,107 @@ if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
   });
 }
+
+
+const storageUI = Object.fromEntries(["dialog","open","period","date","trash","status","preview","execute","close"].map(k=>[k,document.getElementById("storage-clean-"+k)||document.getElementById("storage-"+k)]));
+let storagePlan=null, storageBusy=false;
+function storageInvalidate(){
+  storagePlan=null; storageUI.execute.disabled=true; storageUI.status.textContent="";
+  storageUI.date.hidden=storageUI.period.value!=="custom";
+}
+function storageRange(){
+  const n=new Date(), month=new Date(n.getFullYear(),n.getMonth(),1).getTime();
+  const p=storageUI.period.value;
+  let from=0,to=month;
+  if(p==="month")from=new Date(n.getFullYear(),n.getMonth()-1,1).getTime();
+  if(p==="30")to=n.getTime()-30*86400000;
+  if(p==="custom"){
+    if(!storageUI.date.value)throw Error("Выберите дату.");
+    to=new Date(storageUI.date.value+"T00:00:00").getTime();
+    if(!Number.isFinite(to)||to>n.getTime())throw Error("Некорректная дата.");
+  }
+  return {from,to,trash:storageUI.trash.checked};
+}
+function storageFiles(m){
+  const rows=m.type==="file-group"?(Array.isArray(m.files)?m.files:Object.values(m.files||{})):[m];
+  return rows.filter(x=>x&&typeof x.path==="string").map(x=>({path:x.path,size:Number(x.size)||0}));
+}
+async function storageBuild(room,range){
+  const [a,b]=await Promise.all([get(roomRef(room)),get(ref(db,"trash/"+room))]);
+  const entries=[],keep=new Set(),paths=new Map();
+  for(const [branch,snap] of [["rooms",a],["trash",b]]){
+    for(const [id,m] of Object.entries(snap.val()||{})){
+      const chosen=branch==="trash"?range.trash:Number.isFinite(m.ts)&&m.ts>=range.from&&m.ts<range.to;
+      const files=storageFiles(m);
+      if(chosen){
+        entries.push({branch,id,m,files});
+        for(const f of files){
+          if(!f.path.startsWith(room+"/")||f.path.slice(room.length+1).includes("/")||!f.path.slice(room.length+1))throw Error("Неожиданный путь вложения. Очистка остановлена.");
+          paths.set(f.path,f.size);
+        }
+      }else for(const f of files)keep.add(f.path);
+    }
+  }
+  for(const p of keep)paths.delete(p);
+  return {room,range,entries,paths,signature:JSON.stringify(entries.map(e=>[e.branch,e.id,e.m]))+JSON.stringify([...paths])};
+}
+function storageDescribe(p){
+  return "Сообщений: "+p.entries.filter(e=>e.branch==="rooms").length+"\nКорзина: "+p.entries.filter(e=>e.branch==="trash").length+"\nВложений: "+p.paths.size+"\nОбъём по метаданным: "+(Array.from(p.paths.values()).reduce((a,b)=>a+b,0)/1e6).toFixed(1)+" МБ\nДо: "+new Date(p.range.to).toLocaleString()+" (не включая эту дату)";
+}
+function storageLock(v){
+  storageBusy=v;
+  for(const k of ["period","date","trash","preview","close"])storageUI[k].disabled=v;
+  storageUI.execute.disabled=v||!storagePlan||!storagePlan.entries.length;
+}
+storageUI.open.addEventListener("click",()=>{storageInvalidate();storageUI.dialog.showModal();});
+storageUI.close.addEventListener("click",()=>storageUI.dialog.close());
+storageUI.dialog.addEventListener("cancel",e=>{if(storageBusy)e.preventDefault();});
+for(const k of ["period","date","trash"])storageUI[k].addEventListener("change",storageInvalidate);
+storageUI.preview.addEventListener("click",async()=>{
+  storageInvalidate();storageLock(true);
+  try{
+    if(!cryptoKey||!passphraseValue)throw Error("Войдите в комнату.");
+    storageUI.status.textContent="Проверяем записи…";
+    storagePlan=await storageBuild(await hashRoom(passphraseValue),storageRange());
+    storageUI.status.textContent=storageDescribe(storagePlan);
+  }catch(e){storageUI.status.textContent="Ошибка: "+e.message;}
+  finally{storageLock(false);}
+});
+storageUI.execute.addEventListener("click",async()=>{
+  if(storageBusy||!storagePlan)return;
+  if(!window.confirm("Удалить выбранные сообщения и вложения у всех участников навсегда?"))return;
+  const old=storagePlan;storageLock(true);let done=0;
+  try{
+    if(!cryptoKey||await hashRoom(passphraseValue)!==old.room)throw Error("Комната изменилась.");
+    const fresh=await storageBuild(old.room,old.range);
+    if(fresh.signature!==old.signature)throw Error("Данные изменились. Выполните расчёт заново.");
+    const bucket=supabase.storage.from(FILES_BUCKET);
+    // Keep database references until their storage objects have been checked.
+    const paths=[...fresh.paths.keys()];
+    for(let i=0;i<paths.length;i+=25){
+      const batch=paths.slice(i,i+25);
+      const {error}=await bucket.remove(batch);
+      if(error)throw error;
+      for(const path of batch){
+        const name=path.slice(old.room.length+1);
+        const {data,error:checkError}=await bucket.list(old.room,{search:name,limit:100});
+        if(checkError)throw checkError;
+        if(!Array.isArray(data)||data.some(x=>x.name===name))throw Error("Не удалось подтвердить удаление вложения.");
+      }
+      storageUI.status.textContent="Проверено вложений: "+Math.min(i+25,paths.length)+" / "+paths.length;
+    }
+    for(let i=0;i<fresh.entries.length;i+=200){
+      const patch={};
+      for(const e of fresh.entries.slice(i,i+200))patch[e.branch+"/"+old.room+"/"+e.id]=null;
+      await update(ref(db),patch);
+      done+=Object.keys(patch).length;
+      storageUI.status.textContent="Удалено записей: "+done+" / "+fresh.entries.length;
+    }
+    const remaining=await storageBuild(old.room,old.range);
+    storageUI.status.textContent="Удалено записей: "+done+". "+(remaining.entries.length?"Остались записи: "+remaining.entries.length+". Повторите расчёт.":"Выбранный период очищен.");
+  }catch(e){storageUI.status.textContent="Очистка остановлена. Удалено записей: "+done+". Некоторые вложения могли уже исчезнуть. Повторите расчёт. Ошибка: "+e.message;}
+  finally{storagePlan=null;storageLock(false);}
+});
 
 // --- init ---
 applyTheme(loadSavedTheme());
