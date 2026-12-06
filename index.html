@@ -4,9 +4,10 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
 <title>Шёпот — приватный чат</title>
+<script>window.whisperStartup={html:Math.round(performance.now())};</script>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
 <link rel="manifest" href="manifest.json" />
 <link rel="icon" href="icon-192.png" />
 <link rel="apple-touch-icon" href="icon-192.png" />
@@ -287,6 +288,7 @@
     <span id="select-count">Выбрано: 0</span>
     <button type="button" id="select-delete-btn" aria-label="Удалить выбранные">🗑 Удалить</button>
   </div>
+  <div id="startup-status" role="status" style="padding:4px 16px;font-size:12px;color:var(--text-muted)">Подключение…</div>
   <div id="presence-bar" class="presence-bar hidden"></div>
 
   <div class="messages-wrap">
@@ -403,6 +405,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebas
 import { getDatabase, ref, push, onValue, off, update, remove, set, get, onDisconnect, serverTimestamp, query, orderByChild, limitToLast, endBefore, startAt } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-database.js";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+window.whisperStartup.modules=Math.round(performance.now());
 // --- Supabase (file storage only) ---
 const SUPABASE_URL = "https://alfgvgckpcwnkzlpnoit.supabase.co";
 const SUPABASE_KEY = "sb_publishable_soBH65doWx5J6ImyyAwOrw_payFwa1Z";
@@ -1007,7 +1010,15 @@ function playNotifSound() {
 async function showAppNotification(title, options) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   const isStandalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
-  if ("serviceWorker" in navigator) {
+  window.addEventListener("offline",()=>{document.getElementById("startup-status").textContent="Нет соединения";});
+window.addEventListener("online",()=>{document.getElementById("startup-status").textContent="Подключение…";});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message",e=>{
+    if(e.data?.type!=="WHISPER_UPDATE")return;
+    if(document.getElementById("whisper-update"))return;
+    const b=document.createElement("button");b.id="whisper-update";b.textContent="Доступно обновление — открыть";b.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;padding:10px;border-radius:8px";
+    b.onclick=()=>{if(!storageBusy&&confirm("Обновить приложение? Несохранённый черновик может исчезнуть."))location.reload();};document.body.append(b);
+  });
     const reg = await navigator.serviceWorker.ready;
     await reg.showNotification(title, options);
     return;
@@ -1248,7 +1259,9 @@ async function handleJoin() {
   joinBtn.disabled = true;
   joinBtn.textContent = "Открываем…";
   try {
+    const keyStart=performance.now();
     cryptoKey = await deriveKey(passphrase);
+    window.whisperStartup.keyMs=Math.round(performance.now()-keyStart);
     passphraseValue = passphrase;
     const room = await hashRoom(passphrase);
     decryptedCache.clear();
@@ -1258,11 +1271,21 @@ async function handleJoin() {
 
     if (rememberCheckbox.checked) { saveLogin(name, passphrase); } else { clearSavedLogin(); }
 
-    unsubscribe = subscribeRoom(room, handleSnapshot);
+    const status=document.getElementById("startup-status");
+    status.textContent="Подключение…";
+    window.whisperStartup.subscribe=Math.round(performance.now());
+    unsubscribe = subscribeRoom(room, async (rows,history)=>{
+      await handleSnapshot(rows,history);
+      if(!window.whisperStartup.firstMessages)window.whisperStartup.firstMessages=Math.round(performance.now());
+      status.textContent=navigator.onLine?"История получена":"Нет соединения";
+      status.title=JSON.stringify(window.whisperStartup);
+      console.info("Whisper startup",window.whisperStartup);
+    });
     unsubscribePresenceTrack = trackPresence(room, name);
     unsubscribePresenceList = subscribePresence(room, name, renderPresence);
     joinScreen.classList.add("hidden");
     chatScreen.classList.remove("hidden");
+    window.whisperStartup.interface=Math.round(performance.now());
   } catch (err) {
     showJoinError(`Не получилось открыть комнату: ${err?.message || "неизвестная ошибка"}.`);
   } finally {
