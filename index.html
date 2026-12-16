@@ -1443,13 +1443,15 @@ async function readFileWithRetry(file, attempts = 3, delayMs = 1000) {
   let lastErr;
   for (let i = 0; i < attempts; i++) {
     try {
-      return await file.arrayBuffer();
+      if (i % 2 === 0) return await file.arrayBuffer();
+      return await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.onabort=()=>reject(new Error("Чтение прервано"));reader.readAsArrayBuffer(file);});
     } catch (err) {
       lastErr = err;
       if (i < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
     }
   }
-  throw lastErr;
+  logDiag({when:new Date().toISOString(),event:"attachment-read-failed",error:lastErr?.name||"unknown"});
+  throw new Error("Не удалось прочитать файл. Выбери его повторно через галерею или «Файлы».");
 }
 
 async function prepareFileForUpload(file) {
@@ -1502,8 +1504,11 @@ async function uploadOneFile(file, captionText) {
     }
     const id = await sendMessage(room, entry);
     ownIds.add(id);
+    return true;
   } catch (err) {
+    logDiag({when:new Date().toISOString(),event:"attachment-send-failed",error:err?.name||"unknown"});
     showChatError(`Не получилось отправить «${file.name}»: ${err?.message || err}`);
+    return false;
   }
 }
 
@@ -1877,33 +1882,57 @@ async function uploadFileGroup(files, captionText) {
     }
     const id = await sendMessage(room, entry);
     ownIds.add(id);
+    return true;
   } catch {
     showChatError("Не получилось отправить альбом файлов.");
+    return false;
   }
 }
 
 async function handleFilesSelected(fileList) {
   const files = Array.from(fileList || []);
-  if (files.length === 0 || !cryptoKey) return;
+  if (!files.length || !cryptoKey || attachBtn.disabled) return;
   showChatError("");
-  const captionText = draftInput.value.trim();
+  const captionText = draftInput.value.trim(), originalDraft=draftInput.value;
+  const originalKey=cryptoKey;
+  // Bound temporary plaintext memory; no persistent copies.
+  if(files.some(f=>f.size>MAX_FILE_MB*1024*1024)){
+    showChatError("Один из файлов больше "+MAX_FILE_MB+" МБ. Выбери файлы меньшего размера.");
+    fileInputMedia.value="";fileInputDoc.value="";return;
+  }
+  if(files.reduce((n,f)=>n+f.size,0)>90*1024*1024||files.length>30){
+    showChatError("Выбери не более 30 файлов и 90 МБ за один раз.");
+    fileInputMedia.value="";fileInputDoc.value="";return;
+  }
   attachBtn.disabled = true;
+  const failed=[];
   try {
-    if (files.length === 1) {
-      await uploadOneFile(files[0], captionText);
-    } else {
-      await uploadFileGroup(files, captionText);
+    // Initiate reads before waiting for encryption or network.
+    const copies=await Promise.all(files.map(async f=>{
+      try{
+        const buf=await readFileWithRetry(f);
+        return new File([buf],f.name,{type:f.type,lastModified:f.lastModified});
+      }catch(e){failed.push(f.name);return null;}
+    }));
+    if(cryptoKey!==originalKey)return;
+    const ready=copies.filter(Boolean);
+    if(!ready.length){
+      showChatError("Не удалось прочитать: "+failed.join(", ")+". Выбери файлы повторно через галерею или «Файлы».");
+      return;
     }
-    draftInput.value = "";
-    autoResizeDraft();
-    updateSendBtnState();
+    const sent=ready.length===1?await uploadOneFile(ready[0],captionText):await uploadFileGroup(ready,captionText);
+    if(sent&&draftInput.value===originalDraft){
+      draftInput.value="";autoResizeDraft();updateSendBtnState();
+    }
+    if(failed.length){
+      const note="Не прочитаны: "+failed.join(", ")+". Выбери только эти файлы повторно.";
+      if(sent)showChatError(note);else showChatError("Отправка не завершена. "+note);
+    }
+    if(sent)clearComposeContext("file-upload");
   } catch (err) {
-    showChatError(`Не получилось отправить файлы: ${err?.message || "неизвестная ошибка"}.`);
+    showChatError("Не получилось отправить файлы: "+(err?.message||"неизвестная ошибка"));
   } finally {
-    attachBtn.disabled = false;
-    fileInputMedia.value = "";
-    fileInputDoc.value = "";
-    clearComposeContext("file-upload");
+    attachBtn.disabled=false;fileInputMedia.value="";fileInputDoc.value="";
   }
 }
 
