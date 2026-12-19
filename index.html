@@ -12,6 +12,7 @@
 <link rel="icon" href="icon-192.png" />
 <link rel="apple-touch-icon" href="icon-192.png" />
 <meta name="theme-color" content="#12151A" />
+<meta name="whisper-build" content="2026.12.19-1" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="Шёпот" />
@@ -92,6 +93,10 @@
   .theme-panel-divider { height: 1px; background: var(--border); border: none; margin: 0; }
   .theme-panel-label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.5px; }
   .link-btn { background: none; border: none; color: var(--accent); font-size: 13px; cursor: pointer; padding: 0; text-align: left; }
+  .link-btn:disabled { opacity: .55; cursor: default; }
+  .version-detail { color: var(--text-muted); font-size: 12px; line-height: 1.4; max-width: 230px; overflow-wrap: anywhere; }
+  #whisper-update-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:9px 16px; border-bottom:1px solid var(--border); background:var(--surface); color:var(--text); font-size:13px; flex-shrink:0; }
+  #whisper-update-banner .link-btn { white-space:nowrap; }
 
   .presence-bar { padding: 6px 16px; font-size: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border); display: flex; gap: 14px; flex-wrap: wrap; }
   .presence-item { display: flex; align-items: center; gap: 5px; }
@@ -279,10 +284,15 @@
       <button type="button" id="notif-btn" class="link-btn">Включить уведомления</button>
       <button type="button" id="notif-test-btn" class="link-btn">Проверить (тест)</button>
       <hr class="theme-panel-divider" />
-      <span class="theme-panel-label" style="opacity:0.6;">Версия: build-2026-08-12-fileretry</span>
+      <span class="theme-panel-label">Версия приложения</span>
+      <span id="app-version" class="version-detail">2026.12.19-1</span>
+      <span id="update-status" class="version-detail" role="status">Проверка ещё не выполнена</span>
+      <button type="button" id="check-update-btn" class="link-btn">Проверить обновления</button>
+      <button type="button" id="apply-update-btn" class="link-btn hidden">Обновить сейчас</button>
       <button type="button" id="diag-log-btn" class="link-btn">Показать журнал</button>
     </div>
   </header>
+  <div id="whisper-update-banner" class="hidden"><span>Доступно обновление</span><button type="button" id="banner-update-btn" class="link-btn">Обновить</button></div>
   <div id="select-bar" class="select-bar hidden">
     <button type="button" id="select-cancel-btn" aria-label="Отмена">✕</button>
     <span id="select-count">Выбрано: 0</span>
@@ -405,6 +415,27 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.0/firebas
 import { getDatabase, ref, push, onValue, off, update, remove, set, get, onDisconnect, serverTimestamp, query, orderByChild, limitToLast, endBefore, startAt } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-database.js";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+// Capture the original document before theme, login or chat state can modify it.
+// The stylesheet's onload changes its media attribute; normalize that one dynamic attribute.
+function buildSource(doc) {
+  const root = doc.documentElement.cloneNode(true);
+  for (const link of root.querySelectorAll('link[onload]')) {
+    if (link.getAttribute("onload") === "this.media='all'") link.setAttribute("media", "print");
+  }
+  return root.outerHTML;
+}
+const runningBuild = document.querySelector('meta[name="whisper-build"]').content;
+const runningSource = buildSource(document);
+async function buildFingerprint(source) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+}
+const runningFingerprint = buildFingerprint(runningSource).catch(() => null);
+let activeOutgoing = 0;
+async function trackOutgoing(action) {
+  activeOutgoing++;
+  try { return await action(); } finally { activeOutgoing--; }
+}
 window.whisperStartup.modules=Math.round(performance.now());
 // --- Supabase (file storage only) ---
 const SUPABASE_URL = "https://alfgvgckpcwnkzlpnoit.supabase.co";
@@ -1010,15 +1041,7 @@ function playNotifSound() {
 async function showAppNotification(title, options) {
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   const isStandalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
-  window.addEventListener("offline",()=>{document.getElementById("startup-status").textContent="Нет соединения";});
-window.addEventListener("online",()=>{document.getElementById("startup-status").textContent="Подключение…";});
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.addEventListener("message",e=>{
-    if(e.data?.type!=="WHISPER_UPDATE")return;
-    if(document.getElementById("whisper-update"))return;
-    const b=document.createElement("button");b.id="whisper-update";b.textContent="Доступно обновление — открыть";b.style.cssText="position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:9999;padding:10px;border-radius:8px";
-    b.onclick=()=>{if(!storageBusy&&confirm("Обновить приложение? Несохранённый черновик может исчезнуть."))location.reload();};document.body.append(b);
-  });
+  if ("serviceWorker" in navigator) {
     const reg = await navigator.serviceWorker.ready;
     await reg.showNotification(title, options);
     return;
@@ -1606,7 +1629,7 @@ function stopAndSendRecording() {
   mediaRecorder.onstop = () => {
     const blob = new Blob(recordedChunks, { type: mimeType });
     recordedChunks = [];
-    uploadVoiceMessage(blob, durationSec, mimeType);
+    trackOutgoing(() => uploadVoiceMessage(blob, durationSec, mimeType));
   };
   mediaRecorder.stop();
   teardownRecording();
@@ -1706,7 +1729,7 @@ function stopAndSendVideoRecording() {
     videoRecordedChunks = [];
     const ext = mimeType.includes("mp4") ? "mp4" : "webm";
     const file = new File([blob], `video-${Date.now()}.${ext}`, { type: mimeType });
-    uploadOneFile(file, "");
+    trackOutgoing(() => uploadOneFile(file, ""));
   };
   videoMediaRecorder.stop();
   teardownVideoRecording();
@@ -2473,7 +2496,7 @@ document.addEventListener("click", (e) => {
 joinBtn.addEventListener("click", handleJoin);
 passInput.addEventListener("keydown", (e) => { if (e.key === "Enter") handleJoin(); });
 leaveBtn.addEventListener("click", handleLeave);
-sendBtn.addEventListener("click", handleSend);
+sendBtn.addEventListener("click", () => trackOutgoing(handleSend));
 function autoResizeDraft() {
   draftInput.style.height = "auto";
   draftInput.style.height = Math.min(draftInput.scrollHeight, 140) + "px";
@@ -2488,7 +2511,10 @@ forgetBtn.addEventListener("click", () => {
   rememberCheckbox.checked = true;
   forgetBtn.style.display = "none";
 });
-themeBtn.addEventListener("click", () => themePanel.classList.toggle("hidden"));
+themeBtn.addEventListener("click", () => {
+  themePanel.classList.toggle("hidden");
+  if (!themePanel.classList.contains("hidden")) maybeCheckUpdate();
+});
 document.querySelectorAll(".swatch").forEach((btn) => {
   btn.addEventListener("click", () => { applyTheme(btn.dataset.theme); themePanel.classList.add("hidden"); });
 });
@@ -2514,13 +2540,6 @@ wallpaperResetBtn.addEventListener("click", () => {
   try { localStorage.removeItem(WALLPAPER_KEY); } catch {}
   applyWallpaper(null);
 });
-
-if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").catch(() => {});
-  });
-}
-
 
 const storageUI = Object.fromEntries(["dialog","open","period","date","trash","status","preview","execute","close"].map(k=>[k,document.getElementById("storage-clean-"+k)||document.getElementById("storage-"+k)]));
 let storagePlan=null, storageBusy=false;
@@ -2621,6 +2640,133 @@ storageUI.execute.addEventListener("click",async()=>{
   }catch(e){storageUI.status.textContent="Очистка остановлена. Удалено записей: "+done+". Некоторые вложения могли уже исчезнуть. Повторите расчёт. Ошибка: "+e.message;}
   finally{storagePlan=null;storageLock(false);}
 });
+
+// --- app updates (only the application shell; never room or login data) ---
+const updateUI = Object.fromEntries(["app-version","update-status","check-update-btn","apply-update-btn","whisper-update-banner","banner-update-btn"].map(id=>[id,document.getElementById(id)]));
+let lastUpdateCheck = 0, updateCheckPromise = null, availableBuild = null, applyingUpdate = false;
+let swRegistration = null;
+const buildLabel = (name, hash) => name + (hash ? " · " + hash.slice(0, 8) : "");
+runningFingerprint.then(hash => { updateUI["app-version"].textContent = buildLabel(runningBuild, hash); });
+
+function setAvailableBuild(build) {
+  availableBuild = build;
+  updateUI["apply-update-btn"].classList.toggle("hidden", !build);
+  updateUI["whisper-update-banner"].classList.toggle("hidden", !build);
+}
+function setUpdateStatus(message) {
+  updateUI["update-status"].textContent = message;
+}
+function setUpdateBusy(busy) {
+  for (const id of ["check-update-btn","apply-update-btn","banner-update-btn"]) updateUI[id].disabled = busy;
+}
+async function fetchPublishedBuild() {
+  const url = new URL("./index.html", location.href);
+  url.searchParams.set("whisper_check", String(Date.now()));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(url, {cache:"no-store", signal:controller.signal});
+    if (!response.ok) throw Error("HTTP " + response.status);
+    const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+    const name = doc.querySelector('meta[name="whisper-build"]')?.content;
+    if (!name || !doc.querySelector("#chat-screen")) throw Error("Некорректная версия");
+    const hash = await buildFingerprint(buildSource(doc));
+    const currentHash = await runningFingerprint;
+    return {name, hash, different: name !== runningBuild || (currentHash !== null && hash !== currentHash)};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function checkForUpdate(manual = false) {
+  if (updateCheckPromise) return updateCheckPromise;
+  if (manual && swRegistration) swRegistration.update().catch(()=>{});
+  lastUpdateCheck = Date.now();
+  setUpdateBusy(true);
+  setUpdateStatus("Проверяем обновления…");
+  updateCheckPromise = (async () => {
+    try {
+      const published = await fetchPublishedBuild();
+      setAvailableBuild(published.different ? published : null);
+      const checked = new Date().toLocaleTimeString("ru-RU", {hour:"2-digit",minute:"2-digit"});
+      setUpdateStatus((published.different ? "Доступна: " + buildLabel(published.name,published.hash) : "Установлена актуальная версия") + " · " + checked);
+      return published;
+    } catch {
+      setUpdateStatus("Не удалось проверить. Проверь соединение и повтори.");
+      return null;
+    } finally {
+      updateCheckPromise = null;
+      if (!applyingUpdate) setUpdateBusy(false);
+    }
+  })();
+  return updateCheckPromise;
+}
+function maybeCheckUpdate() {
+  if (document.visibilityState === "visible" && Date.now() - lastUpdateCheck > 5 * 60 * 1000) checkForUpdate();
+}
+function updateBlocked() {
+  return storageBusy || attachBtn.disabled || activeOutgoing > 0 || !!mediaRecorder || !!videoMediaRecorder;
+}
+async function applyAppUpdate() {
+  if (applyingUpdate || updateCheckPromise) return;
+  if (updateBlocked()) {
+    alert("Дождись окончания отправки, записи или очистки хранилища.");
+    return;
+  }
+  const draftAtStart = draftInput.value, editAtStart = editingId, replyAtStart = replyContext;
+  const draft = draftAtStart.trim() || editAtStart || replyAtStart;
+  if (!confirm(draft ? "Обновить приложение? Неотправленный черновик или редактирование может исчезнуть." : "Обновить приложение сейчас?")) return;
+  applyingUpdate = true;
+  setUpdateBusy(true);
+  try {
+    const published = await checkForUpdate(true);
+    if (!published?.different) {
+      if (!published) alert("Не удалось проверить новую версию. Приложение не перезагружено.");
+      return;
+    }
+    if (updateBlocked()) {
+      alert("Дождись окончания отправки, записи или очистки хранилища.");
+      return;
+    }
+    if ((draftInput.value !== draftAtStart || editingId !== editAtStart || replyContext !== replyAtStart) && !confirm("Черновик изменился во время проверки. Всё равно обновить?")) return;
+    setUpdateStatus("Загружаем новую версию…");
+    // A normal launch is cache-first; this explicit navigation is network-first.
+    const url = new URL("./index.html", location.href);
+    url.searchParams.set("whisper_refresh", String(Date.now()));
+    url.searchParams.set("whisper_expected", published.hash);
+    location.replace(url.href);
+  } finally {
+    applyingUpdate = false;
+    setUpdateBusy(false);
+  }
+}
+updateUI["check-update-btn"].addEventListener("click",()=>checkForUpdate(true));
+updateUI["apply-update-btn"].addEventListener("click",applyAppUpdate);
+updateUI["banner-update-btn"].addEventListener("click",applyAppUpdate);
+document.addEventListener("visibilitychange",maybeCheckUpdate);
+window.addEventListener("offline",()=>{document.getElementById("startup-status").textContent="Нет соединения";});
+window.addEventListener("online",()=>{
+  document.getElementById("startup-status").textContent="Подключение…";
+  if (document.visibilityState === "visible") checkForUpdate();
+});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", e => {
+    if (e.data?.type === "WHISPER_UPDATE") checkForUpdate();
+  });
+  navigator.serviceWorker.register("sw.js",{updateViaCache:"none"}).then(reg=>{swRegistration=reg;}).catch(()=>{});
+}
+if (new URL(location.href).searchParams.has("whisper_refresh")) {
+  const clean = new URL(location.href);
+  const expected = clean.searchParams.get("whisper_expected");
+  clean.searchParams.delete("whisper_refresh");
+  clean.searchParams.delete("whisper_expected");
+  history.replaceState(history.state,"",clean.href);
+  if (expected) runningFingerprint.then(hash => {
+    if (updateCheckPromise) return;
+    setUpdateStatus(hash === expected ? "Обновление установлено" : "Загружена другая сборка. Проверь обновления ещё раз.");
+  });
+}
+// Do not wait for a version check on the critical startup path.
+setTimeout(maybeCheckUpdate,12000);
 
 // --- init ---
 applyTheme(loadSavedTheme());
